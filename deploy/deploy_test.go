@@ -514,3 +514,173 @@ func TestInitHostPureDockerAndTargetPlatform(t *testing.T) {
 		t.Fatalf("expected 3 docker calls when already initialized, got %d (%+v)", len(activeExec.calls), activeExec.calls)
 	}
 }
+
+func TestDirectBuildDeployAndPruneImages(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	dockerfile := "FROM gcr.io/distroless/static-debian12:nonroot\nCOPY app /app/app\n"
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appYAML := `
+app: demo-direct
+build:
+  mode: direct
+  command: printf 'binary-payload' > "$SWARM_OUT/app"
+services:
+  web:
+    command: ["serve"]
+    port: 8080
+hooks:
+  pre_deploy:
+    - container: ["migrate"]
+`
+	if err := os.WriteFile(filepath.Join(dir, "swarm.yaml"), []byte(strings.TrimSpace(appYAML)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prodDir := filepath.Join(dir, "deploy", "targets", "prod")
+	if err := os.MkdirAll(prodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "swarm.yaml"), []byte("host: ubuntu@203.0.113.10\ndomain: direct.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, ".env"), []byte("APP_ENV=production\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(filepath.Join(dir, "swarm.yaml"), "", "prod")
+	if err != nil {
+		t.Fatalf("Load direct config: %v", err)
+	}
+	if cfg.EffectiveBuildMode() != "direct" || cfg.App.Image != "demo-direct" {
+		t.Fatalf("mode=%q image=%q, want direct / demo-direct", cfg.EffectiveBuildMode(), cfg.App.Image)
+	}
+	if goos, goarch := cfg.ParsePlatform(); goos != "linux" || goarch != "amd64" {
+		t.Fatalf("ParsePlatform = (%q, %q), want (linux, amd64)", goos, goarch)
+	}
+
+	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer healthSrv.Close()
+	cfg.Target.HealthURL = healthSrv.URL + "/up"
+
+	exec := &fakeExecutor{
+		handler: func(spec CmdSpec, _ string) (CmdResult, error) {
+			if spec.Name == "git" {
+				return CmdResult{Stdout: "abc1234\n"}, nil
+			}
+			if spec.Name == "sh" {
+				// 验证真实在临时 SWARM_OUT 下生成产物文件以计算稳定哈希。
+				var outDir string
+				for _, e := range spec.Env {
+					if v, ok := strings.CutPrefix(e, "SWARM_OUT="); ok {
+						outDir = v
+					}
+				}
+				if outDir == "" {
+					return CmdResult{}, errors.New("missing SWARM_OUT")
+				}
+				if err := os.WriteFile(filepath.Join(outDir, "app"), []byte("binary-payload"), 0o755); err != nil {
+					return CmdResult{}, err
+				}
+				return CmdResult{}, nil
+			}
+			if spec.Name == "docker" && slices.Contains(spec.Args, "image") && slices.Contains(spec.Args, "inspect") {
+				return CmdResult{}, errors.New("no such image")
+			}
+			if spec.Name == "docker" && slices.Contains(spec.Args, "secret") && slices.Contains(spec.Args, "ls") {
+				return CmdResult{}, nil
+			}
+			if spec.Name == "docker" && slices.Contains(spec.Args, "image") && slices.Contains(spec.Args, "ls") {
+				return CmdResult{
+					Stdout: strings.Join([]string{
+						"2026-12-08 04:00:00\tdemo-direct:sha-0000004-44444444",
+						"2026-12-08 03:00:00\tdemo-direct:sha-0000003-33333333",
+						"2026-12-08 02:00:00\tdemo-direct:sha-0000002-22222222",
+						"2026-12-08 01:00:00\tdemo-direct:sha-0000001-11111111",
+					}, "\n"),
+				}, nil
+			}
+			return CmdResult{}, nil
+		},
+	}
+
+	d := &Deployer{Exec: exec, Stdout: io.Discard, Stderr: io.Discard}
+	res, err := d.Deploy(context.Background(), cfg, DeployOptions{
+		HealthTimeout:  time.Second,
+		HealthInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Deploy direct: %v", err)
+	}
+	if !strings.HasPrefix(res.Image, "demo-direct:sha-abc1234-") {
+		t.Fatalf("unexpected direct image tag %q", res.Image)
+	}
+	if !slices.Equal(res.PrunedImages, []string{"demo-direct:sha-0000002-22222222", "demo-direct:sha-0000001-11111111"}) {
+		t.Fatalf("unexpected pruned images: %v", res.PrunedImages)
+	}
+
+	var sawBuildxLoad, sawPull, sawResolveNever, sawLocalCompile bool
+	for _, call := range exec.calls {
+		if call.Name == "sh" && slices.Contains(call.Env, "SWARM_GOARCH=amd64") {
+			sawLocalCompile = true
+		}
+		if call.Name == "docker" && slices.Contains(call.Args, "buildx") && slices.Contains(call.Args, "--load") && slices.Contains(call.Args, "--builder") {
+			sawBuildxLoad = true
+		}
+		if call.Name == "docker" && slices.Contains(call.Args, "pull") {
+			sawPull = true
+		}
+		if call.Name == "docker" && slices.Contains(call.Args, "stack") && slices.Contains(call.Args, "deploy") {
+			joined := strings.Join(call.Args, " ")
+			if strings.Contains(joined, "--resolve-image never") && !strings.Contains(joined, "--with-registry-auth") {
+				sawResolveNever = true
+			}
+		}
+	}
+	if !sawLocalCompile || !sawBuildxLoad || sawPull || !sawResolveNever {
+		t.Fatalf("flags mismatch: local=%v buildxLoad=%v pull=%v resolveNever=%v", sawLocalCompile, sawBuildxLoad, sawPull, sawResolveNever)
+	}
+
+	// 验证已有相同内容哈希镜像时跳过远端 buildx，直接复用；且显式传入远端 registry --image 时走 pull 分支。
+	reuseExec := &fakeExecutor{
+		handler: func(spec CmdSpec, _ string) (CmdResult, error) {
+			if spec.Name == "git" {
+				return CmdResult{Stdout: "abc1234\n"}, nil
+			}
+			if spec.Name == "sh" {
+				var outDir string
+				for _, e := range spec.Env {
+					if v, ok := strings.CutPrefix(e, "SWARM_OUT="); ok {
+						outDir = v
+					}
+				}
+				_ = os.WriteFile(filepath.Join(outDir, "app"), []byte("binary-payload"), 0o755)
+				return CmdResult{}, nil
+			}
+			if spec.Name == "docker" && slices.Contains(spec.Args, "image") && slices.Contains(spec.Args, "inspect") {
+				return CmdResult{Stdout: "sha256:existing\n"}, nil
+			}
+			return CmdResult{}, nil
+		},
+	}
+	reuseRes, err := (&Deployer{Exec: reuseExec, Stdout: io.Discard, Stderr: io.Discard}).Build(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Build reuse: %v", err)
+	}
+	if !reuseRes.Reused {
+		t.Fatalf("expected Reused=true when image already exists")
+	}
+	for _, call := range reuseExec.calls {
+		if call.Name == "docker" && slices.Contains(call.Args, "buildx") {
+			t.Fatal("must not call buildx when image already exists")
+		}
+	}
+
+	if hasRegistryHost("demo-direct:sha-123") || !hasRegistryHost("ghcr.io/org/app:sha-123") || !hasRegistryHost("localhost:5000/app:latest") {
+		t.Fatal("hasRegistryHost returned unexpected classification")
+	}
+}

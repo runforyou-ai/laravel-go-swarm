@@ -42,6 +42,8 @@ func run(ctx context.Context, args []string, d *deploy.Deployer, stdout, stderr 
 	switch subcmd {
 	case "init":
 		return runInit(ctx, rest, d, stdout, stderr)
+	case "build":
+		return runBuild(ctx, rest, d, stdout, stderr)
 	case "deploy":
 		return runDeploy(ctx, rest, d, stdout, stderr)
 	case "render":
@@ -115,6 +117,33 @@ func runInit(ctx context.Context, args []string, d *deploy.Deployer, stdout, std
 		return writeJSON(stdout, res)
 	}
 	_, err = fmt.Fprintf(stdout, "Initialized Swarm and Traefik on %s (network=%s)\n", res.Host, res.Network)
+	return err
+}
+
+func runBuild(ctx context.Context, args []string, d *deploy.Deployer, stdout, stderr io.Writer) error {
+	var common commonFlags
+
+	fs := newFlagSet("build", stderr)
+	registerCommonFlags(fs, &common, true, true)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := validateFormat(common.format); err != nil {
+		return err
+	}
+
+	cfg, err := deploy.Load(common.configPath, common.targetsDir, common.target)
+	if err != nil {
+		return err
+	}
+	res, err := d.Build(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if common.format == "json" {
+		return writeJSON(stdout, res)
+	}
+	_, err = fmt.Fprintln(stdout, res.Image)
 	return err
 }
 
@@ -440,7 +469,8 @@ func printUsage(w io.Writer) {
 
 Commands:
   init       Initialize Swarm, overlay network, and Traefik v3 edge stack
-  deploy     Build/push image (or use --image), sync secret, run hooks, and deploy Swarm stack
+  build      Build image (direct local-build+remote-assemble or registry push) and print tag
+  deploy     Build image (or use --image), sync secret, run hooks, and deploy Swarm stack
   render     Print rendered Swarm stack.yml (or --traefik) to stdout
   status     Show Swarm stack services and tasks
   logs       Stream or print Swarm service logs (-F to follow, --tail N)

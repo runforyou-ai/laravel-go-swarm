@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -60,9 +62,19 @@ type DeployResult struct {
 	Image         string   `json:"image"`
 	SecretName    string   `json:"secret_name,omitempty"`
 	PrunedSecrets []string `json:"pruned_secrets,omitempty"`
+	PrunedImages  []string `json:"pruned_images,omitempty"`
 	HealthURL     string   `json:"health_url,omitempty"`
 	DryRun        bool     `json:"dry_run,omitempty"`
 	StackYAML     string   `json:"stack_yaml,omitempty"`
+}
+
+// BuildResult 返回本机交叉编译与远端封装镜像的结果。
+type BuildResult struct {
+	Target   string `json:"target"`
+	Host     string `json:"host"`
+	Image    string `json:"image"`
+	Platform string `json:"platform"`
+	Reused   bool   `json:"reused,omitempty"`
 }
 
 // ServiceStatus 对应 docker stack services 的 JSON 输出行。
@@ -194,7 +206,112 @@ func (d *Deployer) InitHost(ctx context.Context, cfg *ResolvedConfig) (*InitResu
 	}, nil
 }
 
-// Deploy 执行构建推送（除非指定 --image）、Secret 轮换、前置钩子门禁、滚动部署、后置钩子与健康检查收敛。
+// Build 按配置执行镜像构建：direct 模式在本机执行编译脚本后直传目标宿主机组装镜像，registry 模式在本机执行 buildx 推送至镜像仓库。
+func (d *Deployer) Build(ctx context.Context, cfg *ResolvedConfig) (*BuildResult, error) {
+	sha, err := d.resolveGitSHA(ctx, cfg.AppDir)
+	if err != nil {
+		return nil, err
+	}
+
+	platform := cfg.EffectivePlatform()
+	host := dockerHost(cfg.Target.Host)
+	if cfg.EffectiveBuildMode() == "direct" {
+		buildCtx := cfg.App.Context
+		var imageRef string
+		if cmdText := strings.TrimSpace(cfg.App.Build.Command); cmdText != "" {
+			outDir, err := os.MkdirTemp("", "swarm-build-*")
+			if err != nil {
+				return nil, fmt.Errorf("create temp build output dir: %w", err)
+			}
+			defer func() { _ = os.RemoveAll(outDir) }()
+
+			d.logf("==> 本机交叉编译产物 (%s)", platform)
+			if _, err := d.exec().Run(ctx, CmdSpec{
+				Name:   "sh",
+				Args:   []string{"-ec", cmdText},
+				Dir:    cfg.AppDir,
+				Env:    buildEnvSlice(cfg, outDir),
+				Stdout: d.stdout(),
+				Stderr: d.stderr(),
+			}); err != nil {
+				return nil, fmt.Errorf("build command failed: %w", err)
+			}
+
+			hash8, err := hashDirectInputs(cfg.App.Dockerfile, outDir)
+			if err != nil {
+				return nil, err
+			}
+			imageRef = fmt.Sprintf("%s:sha-%s-%s", cfg.App.Image, sha, hash8)
+			buildCtx = outDir
+		} else {
+			imageRef = cfg.App.Image + ":sha-" + sha
+		}
+
+		if d.imageExists(ctx, host, imageRef) {
+			d.logf("==> 复用目标宿主机已有镜像 %s", imageRef)
+			return &BuildResult{
+				Target:   cfg.TargetName,
+				Host:     cfg.Target.Host,
+				Image:    imageRef,
+				Platform: platform,
+				Reused:   true,
+			}, nil
+		}
+
+		d.logf("==> 直传产物并在 %s 组装镜像 %s (%s)", cfg.Target.Host, imageRef, platform)
+		if _, err := d.exec().Run(ctx, CmdSpec{
+			Name: "docker",
+			Args: []string{
+				"-H", host,
+				"buildx", "build",
+				"--builder", "default",
+				"--load",
+				"--platform", platform,
+				"-f", cfg.App.Dockerfile,
+				"-t", imageRef,
+				buildCtx,
+			},
+			Stdout: d.stdout(),
+			Stderr: d.stderr(),
+		}); err != nil {
+			return nil, fmt.Errorf("remote docker build %s on %s: %w", imageRef, cfg.Target.Host, err)
+		}
+
+		return &BuildResult{
+			Target:   cfg.TargetName,
+			Host:     cfg.Target.Host,
+			Image:    imageRef,
+			Platform: platform,
+		}, nil
+	}
+
+	imageRef := cfg.App.Image + ":sha-" + sha
+	d.logf("==> 构建并推送镜像 %s (%s)", imageRef, platform)
+	if _, err := d.exec().Run(ctx, CmdSpec{
+		Name: "docker",
+		Args: []string{
+			"buildx", "build",
+			"--platform", platform,
+			"--push",
+			"-f", cfg.App.Dockerfile,
+			"-t", imageRef,
+			cfg.App.Context,
+		},
+		Stdout: d.stdout(),
+		Stderr: d.stderr(),
+	}); err != nil {
+		return nil, fmt.Errorf("build and push %s: %w", imageRef, err)
+	}
+
+	return &BuildResult{
+		Target:   cfg.TargetName,
+		Host:     cfg.Target.Host,
+		Image:    imageRef,
+		Platform: platform,
+	}, nil
+}
+
+// Deploy 执行构建分发（除非指定 --image）、Secret 轮换、前置钩子门禁、滚动部署、后置钩子与健康检查收敛。
 func (d *Deployer) Deploy(ctx context.Context, cfg *ResolvedConfig, opts DeployOptions) (*DeployResult, error) {
 	var envBytes []byte
 	var secretName string
@@ -209,39 +326,24 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *ResolvedConfig, opts DeployO
 	}
 
 	imageRef := strings.TrimSpace(opts.Image)
-	if imageRef == "" {
-		shaRes, err := d.exec().Run(ctx, CmdSpec{
-			Name: "git",
-			Args: []string{"-C", cfg.AppDir, "rev-parse", "--short", "HEAD"},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("resolve git sha: %w", err)
-		}
-		sha := strings.TrimSpace(shaRes.Stdout)
-		if sha == "" {
-			return nil, errors.New("resolve git sha: empty output")
-		}
-		imageRef = cfg.App.Image + ":sha-" + sha
-
-		platform := cfg.EffectivePlatform()
-		if !opts.DryRun {
-			d.logf("==> 构建并推送镜像 %s (%s)", imageRef, platform)
-			if _, err := d.exec().Run(ctx, CmdSpec{
-				Name: "docker",
-				Args: []string{
-					"buildx", "build",
-					"--platform", platform,
-					"--push",
-					"-f", cfg.App.Dockerfile,
-					"-t", imageRef,
-					cfg.App.Context,
-				},
-				Stdout: d.stdout(),
-				Stderr: d.stderr(),
-			}); err != nil {
-				return nil, fmt.Errorf("build and push %s: %w", imageRef, err)
+	localImage := false
+	if opts.DryRun {
+		if imageRef == "" {
+			sha, err := d.resolveGitSHA(ctx, cfg.AppDir)
+			if err != nil {
+				return nil, err
 			}
+			imageRef = cfg.App.Image + ":sha-" + sha
 		}
+	} else if imageRef == "" {
+		buildRes, err := d.Build(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		imageRef = buildRes.Image
+		localImage = cfg.EffectiveBuildMode() == "direct"
+	} else {
+		localImage = cfg.EffectiveBuildMode() == "direct" && !hasRegistryHost(imageRef)
 	}
 
 	stackYAML, err := RenderStack(cfg, imageRef, secretName)
@@ -270,14 +372,16 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *ResolvedConfig, opts DeployO
 		}
 	}
 
-	d.logf("==> 拉取镜像 %s", imageRef)
-	if _, err := d.exec().Run(ctx, CmdSpec{
-		Name:   "docker",
-		Args:   []string{"-H", host, "pull", imageRef},
-		Stdout: d.stdout(),
-		Stderr: d.stderr(),
-	}); err != nil {
-		return nil, fmt.Errorf("pull image %s: %w", imageRef, err)
+	if !localImage {
+		d.logf("==> 拉取镜像 %s", imageRef)
+		if _, err := d.exec().Run(ctx, CmdSpec{
+			Name:   "docker",
+			Args:   []string{"-H", host, "pull", imageRef},
+			Stdout: d.stdout(),
+			Stderr: d.stderr(),
+		}); err != nil {
+			return nil, fmt.Errorf("pull image %s: %w", imageRef, err)
+		}
 	}
 
 	if !opts.SkipHooks && len(cfg.App.Hooks.PreDeploy) > 0 {
@@ -288,9 +392,16 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *ResolvedConfig, opts DeployO
 	}
 
 	d.logf("==> 滚动部署 Stack %s", cfg.Target.Stack)
+	stackArgs := []string{"-H", host, "stack", "deploy"}
+	if localImage {
+		stackArgs = append(stackArgs, "--resolve-image", "never")
+	} else {
+		stackArgs = append(stackArgs, "--with-registry-auth", "--resolve-image", "always")
+	}
+	stackArgs = append(stackArgs, "--detach=false", "-c", "-", cfg.Target.Stack)
 	if _, err := d.exec().Run(ctx, CmdSpec{
 		Name:   "docker",
-		Args:   []string{"-H", host, "stack", "deploy", "--with-registry-auth", "--resolve-image", "always", "--detach=false", "-c", "-", cfg.Target.Stack},
+		Args:   stackArgs,
 		Stdin:  strings.NewReader(stackYAML),
 		Stdout: d.stdout(),
 		Stderr: d.stderr(),
@@ -302,6 +413,12 @@ func (d *Deployer) Deploy(ctx context.Context, cfg *ResolvedConfig, opts DeployO
 		pruned, err := d.pruneSecrets(ctx, host, cfg.Target.Stack, secretName, cfg.App.KeepSecrets)
 		if err == nil {
 			result.PrunedSecrets = pruned
+		}
+	}
+	if localImage {
+		prunedImages, err := d.pruneImages(ctx, host, cfg.App.Image, imageRef, cfg.App.Build.KeepImages)
+		if err == nil {
+			result.PrunedImages = prunedImages
 		}
 	}
 
@@ -798,6 +915,148 @@ func processEnvSlice(cfg *ResolvedConfig, imageRef string) []string {
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func (d *Deployer) resolveGitSHA(ctx context.Context, appDir string) (string, error) {
+	shaRes, err := d.exec().Run(ctx, CmdSpec{
+		Name: "git",
+		Args: []string{"-C", appDir, "rev-parse", "--short", "HEAD"},
+	})
+	if err != nil {
+		return "", fmt.Errorf("resolve git sha: %w", err)
+	}
+	sha := strings.TrimSpace(shaRes.Stdout)
+	if sha == "" {
+		return "", errors.New("resolve git sha: empty output")
+	}
+	return sha, nil
+}
+
+func (d *Deployer) imageExists(ctx context.Context, host, imageRef string) bool {
+	res, err := d.exec().Run(ctx, CmdSpec{
+		Name: "docker",
+		Args: []string{"-H", host, "image", "inspect", "--format", "{{.Id}}", imageRef},
+	})
+	return err == nil && strings.TrimSpace(res.Stdout) != ""
+}
+
+func (d *Deployer) pruneImages(ctx context.Context, host, imageRepo, activeImage string, keep int) ([]string, error) {
+	if keep <= 0 {
+		keep = 1
+	}
+	res, err := d.exec().Run(ctx, CmdSpec{
+		Name: "docker",
+		Args: []string{"-H", host, "image", "ls", "--filter", "reference=" + imageRepo + ":sha-*", "--format", "{{.CreatedAt}}\t{{.Repository}}:{{.Tag}}"},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	type imageEntry struct {
+		createdAt string
+		ref       string
+	}
+	var entries []imageEntry
+	seen := map[string]bool{}
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		created, ref, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		ref = strings.TrimSpace(ref)
+		if ref == "" || strings.Contains(ref, "<none>") || ref == activeImage || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		entries = append(entries, imageEntry{createdAt: created, ref: ref})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].createdAt > entries[j].createdAt
+	})
+
+	// activeImage 已占 1 个槽位，因此历史镜像仅保留 keep-1 个。
+	historicalKeep := keep - 1
+	if len(entries) <= historicalKeep {
+		return nil, nil
+	}
+
+	var removed []string
+	for _, item := range entries[historicalKeep:] {
+		if _, err := d.exec().Run(ctx, CmdSpec{
+			Name: "docker",
+			Args: []string{"-H", host, "image", "rm", item.ref},
+		}); err == nil {
+			removed = append(removed, item.ref)
+		}
+	}
+	return removed, nil
+}
+
+func hashDirectInputs(dockerfilePath, outDir string) (string, error) {
+	h := sha256.New()
+	dfBytes, err := os.ReadFile(dockerfilePath)
+	if err != nil {
+		return "", fmt.Errorf("read Dockerfile %s: %w", dockerfilePath, err)
+	}
+	_, _ = io.WriteString(h, "Dockerfile\x00")
+	_, _ = h.Write(dfBytes)
+
+	var relPaths []string
+	if err := filepath.WalkDir(outDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(outDir, p)
+		if err != nil {
+			return err
+		}
+		relPaths = append(relPaths, filepath.ToSlash(rel))
+		return nil
+	}); err != nil {
+		return "", fmt.Errorf("walk build output dir %s: %w", outDir, err)
+	}
+	slices.Sort(relPaths)
+
+	for _, rel := range relPaths {
+		fullPath := filepath.Join(outDir, filepath.FromSlash(rel))
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			return "", fmt.Errorf("read build artifact %s: %w", rel, err)
+		}
+		_, _ = io.WriteString(h, "\x00"+rel+"\x00")
+		_, _ = h.Write(data)
+	}
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:4]), nil
+}
+
+func buildEnvSlice(cfg *ResolvedConfig, outDir string) []string {
+	goos, goarch := cfg.ParsePlatform()
+	return []string{
+		"SWARM_APP=" + cfg.App.App,
+		"SWARM_TARGET=" + cfg.TargetName,
+		"SWARM_STACK=" + cfg.Target.Stack,
+		"SWARM_DOMAIN=" + cfg.Target.Domain,
+		"SWARM_PLATFORM=" + cfg.EffectivePlatform(),
+		"SWARM_GOOS=" + goos,
+		"SWARM_GOARCH=" + goarch,
+		"SWARM_OUT=" + outDir,
+	}
+}
+
+func hasRegistryHost(imageRef string) bool {
+	first, _, hasSlash := strings.Cut(imageRef, "/")
+	if !hasSlash {
+		return false
+	}
+	return first == "localhost" || strings.ContainsAny(first, ".:")
 }
 
 func mapsKeys[M ~map[string]V, V any](m M) func(func(string) bool) {

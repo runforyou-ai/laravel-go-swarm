@@ -23,6 +23,8 @@ const (
 	DefaultTargetsDir = "deploy/targets"
 	// DefaultKeepSecrets 是默认保留的历史 Swarm Secret 数量。
 	DefaultKeepSecrets = 3
+	// DefaultKeepImages 是 direct 模式下目标宿主机默认保留的历史镜像数量。
+	DefaultKeepImages = 3
 	// DefaultSecretTarget 是容器内挂载应用环境文件的默认路径。
 	DefaultSecretTarget = "/app/.env"
 	// DefaultSecretUID 是 Distroless nonroot 用户 UID。
@@ -66,10 +68,18 @@ func (d Duration) DurationValue() time.Duration {
 	return time.Duration(d)
 }
 
+// BuildConfig 描述镜像构建与分发模式：支持本机编译产物直传目标宿主机打包（direct）或推送至镜像仓库（registry）。
+type BuildConfig struct {
+	Mode       string `yaml:"mode,omitempty"`
+	Command    string `yaml:"command,omitempty"`
+	KeepImages int    `yaml:"keep_images,omitempty"`
+}
+
 // AppConfig 描述项目根目录 swarm.yaml 中的声明式 Swarm 应用架构与自定义任务。
 type AppConfig struct {
 	App         string                   `yaml:"app"`
 	Image       string                   `yaml:"image"`
+	Build       BuildConfig              `yaml:"build,omitempty"`
 	Platform    string                   `yaml:"platform,omitempty"`
 	Dockerfile  string                   `yaml:"dockerfile,omitempty"`
 	Context     string                   `yaml:"context,omitempty"`
@@ -327,6 +337,12 @@ func applyAppDefaults(app *AppConfig, appDir string) {
 	if app.KeepSecrets <= 0 {
 		app.KeepSecrets = DefaultKeepSecrets
 	}
+	if app.Build.KeepImages <= 0 {
+		app.Build.KeepImages = DefaultKeepImages
+	}
+	if strings.TrimSpace(app.Image) == "" && (strings.TrimSpace(app.Build.Command) != "" || strings.TrimSpace(app.Build.Mode) == "direct") {
+		app.Image = app.App
+	}
 
 	if strings.TrimSpace(app.Edge.Image) == "" {
 		app.Edge.Image = "traefik:v3.8"
@@ -553,6 +569,9 @@ func validateAppConfig(app *AppConfig) error {
 	if strings.TrimSpace(app.Image) == "" {
 		errs = append(errs, errors.New("swarm config: image is required"))
 	}
+	if mode := strings.TrimSpace(app.Build.Mode); mode != "" && mode != "direct" && mode != "registry" {
+		errs = append(errs, fmt.Errorf("swarm config: build.mode must be direct or registry, got %q", mode))
+	}
 	if len(app.Services) == 0 {
 		errs = append(errs, errors.New("swarm config: at least one service is required"))
 	}
@@ -672,6 +691,26 @@ func (r *ResolvedConfig) EffectivePlatform() string {
 		return trimmed
 	}
 	return r.App.Platform
+}
+
+// EffectiveBuildMode 返回生效的镜像构建与分发模式：未显式声明时，配置了 build.command 默认采用 direct，否则采用 registry。
+func (r *ResolvedConfig) EffectiveBuildMode() string {
+	if m := strings.TrimSpace(r.App.Build.Mode); m != "" {
+		return m
+	}
+	if strings.TrimSpace(r.App.Build.Command) != "" {
+		return "direct"
+	}
+	return "registry"
+}
+
+// ParsePlatform 将 EffectivePlatform 解析为 GOOS 与 GOARCH，缺失时默认返回 linux/amd64。
+func (r *ResolvedConfig) ParsePlatform() (goos, goarch string) {
+	parts := strings.SplitN(strings.TrimSpace(r.EffectivePlatform()), "/", 2)
+	if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != "" {
+		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	}
+	return "linux", "amd64"
 }
 
 // EffectiveHealthURL 返回部署后需要探测的外部健康检查地址（无公开服务且未配置 health_url 时返回空）。

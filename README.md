@@ -6,8 +6,8 @@ Declarative Docker Swarm + Traefik v3 zero-downtime deployment CLI (`go tool swa
 
 ## Features
 
-- **Declarative `swarm.yaml`**: Define services, edge proxy options, hooks, tasks, and stories in `swarm.yaml`, paired with per-target `deploy/targets/<name>/swarm.yaml`.
-- **Direct SSH Docker Execution & Stdin Secrets**: Runs remote Swarm operations over `docker -H ssh://<host>`, streams `.env` secrets via stdin, and passes normalized `--env-file` values directly to one-off hook and task containers.
+- **Declarative `swarm.yaml`**: Define services, build mode (`direct` or `registry`), edge proxy options, hooks, tasks, and stories in `swarm.yaml`, paired with per-target `deploy/targets/<name>/swarm.yaml`.
+- **Direct SSH Docker Execution & Stdin Secrets**: Runs remote Swarm operations over `docker -H ssh://<host>`, streams `.env` secrets via stdin, and supports cross-compiling locally and assembling runtime images directly on the target host without a registry.
 - **Zero-downtime Rolling Deploys**: Generates `start-first` update policies, HTTP health probes, `SHUTDOWN_DRAIN_DELAY` draining (`503` on `/up` before `server.Shutdown`), `stop_grace_period`, and Traefik v3 streaming (`flushinterval=-1`).
 - **Envoy-style `hooks`, `tasks`, and `stories`**: Configure `pre_deploy` / `post_deploy` lifecycle hooks alongside named `container` / `shell` / `local` tasks and stories invoked via `go tool swarm run <name>`.
 - **Laravel Go Runtime Integration**: Registers Swarm Overlay trusted proxies (`TRUSTED_PROXIES`), mounts secrets at `/app/.env`, and provides `swarm.HandleHealthcheck` and `swarm.Drainer`.
@@ -61,8 +61,12 @@ Create `swarm.yaml` at the repository root:
 
 ```yaml
 app: myapp
-image: ghcr.io/org/myapp
 platform: linux/amd64
+
+build:
+  mode: direct
+  command: |
+    CGO_ENABLED=0 GOOS="$SWARM_GOOS" GOARCH="$SWARM_GOARCH" go build -trimpath -ldflags="-s -w" -o "$SWARM_OUT/app" .
 
 services:
   web:
@@ -105,6 +109,7 @@ go tool swarm deploy -t prod
 Other commands:
 
 ```shell
+go tool swarm build -t prod
 go tool swarm deploy -t prod --image ghcr.io/org/myapp:sha-abc1234
 go tool swarm render -t prod [--traefik]
 go tool swarm status -t prod [--format json]
