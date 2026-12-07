@@ -186,6 +186,9 @@ func TestRenderTraefikAndStackValidYAML(t *testing.T) {
 	if !strings.Contains(traefikYAML, "--certificatesresolvers.letsencrypt.acme.email=ops@example.com") {
 		t.Fatalf("missing ACME email in Traefik YAML:\n%s", traefikYAML)
 	}
+	if !strings.Contains(traefikYAML, "--providers.swarm.refreshseconds=2s") {
+		t.Fatalf("missing Swarm refreshseconds in Traefik YAML:\n%s", traefikYAML)
+	}
 
 	stackYAML, err := RenderStack(cfg, "ghcr.io/example/example-app:sha-abc1234", "example-app_env_12345678")
 	if err != nil {
@@ -202,6 +205,9 @@ func TestRenderTraefikAndStackValidYAML(t *testing.T) {
 		"order: stop-first",
 		"disable: true",
 		"flushinterval=-1",
+		"loadbalancer.healthcheck.path=/up",
+		"loadbalancer.healthcheck.interval=1s",
+		"loadbalancer.healthcheck.timeout=1s",
 		"Host(`app.example.com`) || Host(`api.example.com`)",
 		"name: example-app_env_12345678",
 	} {
@@ -435,5 +441,50 @@ func TestDeployDryRunDoesNotMutate(t *testing.T) {
 		if call.Name == "docker" {
 			t.Fatalf("dry-run must not invoke docker, got call: %+v", call)
 		}
+	}
+}
+
+func TestInitHostStagedCutoverAndTargetPlatform(t *testing.T) {
+	t.Parallel()
+
+	repo := writeTestRepo(t, false)
+	cfg, err := Load(filepath.Join(repo, "swarm.yaml"), "", "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Target.Platform = "linux/arm64"
+	cfg.Target.AdvertiseAddr = "10.0.0.10"
+	if got := cfg.EffectivePlatform(); got != "linux/arm64" {
+		t.Fatalf("EffectivePlatform = %q, want linux/arm64", got)
+	}
+
+	exec := &fakeExecutor{}
+	d := &Deployer{Exec: exec, Stdout: io.Discard, Stderr: io.Discard}
+
+	if _, err := d.InitHost(context.Background(), cfg, InitOptions{SkipTraefik: true, TraefikOnly: true}); err == nil {
+		t.Fatal("expected error when SkipTraefik and TraefikOnly are both true")
+	}
+
+	skipRes, err := d.InitHost(context.Background(), cfg, InitOptions{SkipTraefik: true})
+	if err != nil {
+		t.Fatalf("InitHost SkipTraefik: %v", err)
+	}
+	if skipRes.TraefikYAML != "" {
+		t.Fatalf("expected empty TraefikYAML when SkipTraefik is true")
+	}
+	if len(exec.calls) != 1 || exec.calls[0].Name != "ssh" || exec.calls[0].Args[len(exec.calls[0].Args)-1] != "10.0.0.10" {
+		t.Fatalf("unexpected calls for SkipTraefik: %+v", exec.calls)
+	}
+
+	exec.calls = nil
+	onlyRes, err := d.InitHost(context.Background(), cfg, InitOptions{TraefikOnly: true})
+	if err != nil {
+		t.Fatalf("InitHost TraefikOnly: %v", err)
+	}
+	if onlyRes.TraefikYAML == "" {
+		t.Fatal("expected rendered TraefikYAML when TraefikOnly is true")
+	}
+	if len(exec.calls) != 1 || exec.calls[0].Name != "docker" || !slices.Contains(exec.calls[0].Args, "traefik") {
+		t.Fatalf("unexpected calls for TraefikOnly: %+v", exec.calls)
 	}
 }

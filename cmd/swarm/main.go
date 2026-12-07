@@ -93,11 +93,13 @@ func validateFormat(format string) error {
 
 func runInit(ctx context.Context, args []string, d *deploy.Deployer, stdout, stderr io.Writer) error {
 	var common commonFlags
-	var skipDockerInstall bool
+	var opts deploy.InitOptions
 
 	fs := newFlagSet("init", stderr)
 	registerCommonFlags(fs, &common, true, true)
-	fs.BoolVar(&skipDockerInstall, "skip-docker-install", false, "Require Docker CE to be preinstalled")
+	fs.BoolVar(&opts.SkipDockerInstall, "skip-docker-install", false, "Require Docker CE to be preinstalled")
+	fs.BoolVar(&opts.SkipTraefik, "skip-traefik", false, "Initialize Docker Swarm and overlay network only")
+	fs.BoolVar(&opts.TraefikOnly, "traefik-only", false, "Deploy Traefik edge stack onto an initialized Swarm host")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -109,12 +111,16 @@ func runInit(ctx context.Context, args []string, d *deploy.Deployer, stdout, std
 	if err != nil {
 		return err
 	}
-	res, err := d.InitHost(ctx, cfg, deploy.InitOptions{SkipDockerInstall: skipDockerInstall})
+	res, err := d.InitHost(ctx, cfg, opts)
 	if err != nil {
 		return err
 	}
 	if common.format == "json" {
 		return writeJSON(stdout, res)
+	}
+	if opts.SkipTraefik {
+		_, err = fmt.Fprintf(stdout, "Initialized Swarm on %s (network=%s)\n", res.Host, res.Network)
+		return err
 	}
 	_, err = fmt.Fprintf(stdout, "Initialized Swarm and Traefik on %s (network=%s)\n", res.Host, res.Network)
 	return err

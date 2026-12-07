@@ -98,6 +98,15 @@ go tool swarm init -t prod
 go tool swarm deploy -t prod
 ```
 
+For staged cutovers from an existing reverse proxy, initialize Swarm first, deploy the application stack, then switch Traefik in:
+
+```shell
+go tool swarm init -t prod --skip-traefik
+go tool swarm deploy -t prod --skip-health
+# Stop the legacy reverse proxy on ports 80/443, then attach Traefik:
+go tool swarm init -t prod --traefik-only
+```
+
 Other commands:
 
 ```shell

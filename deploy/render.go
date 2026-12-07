@@ -22,6 +22,7 @@ func RenderTraefik(cfg *ResolvedConfig) (string, error) {
 		"--providers.swarm=true",
 		"--providers.swarm.exposedbydefault=false",
 		"--providers.swarm.network=" + edge.Network,
+		"--providers.swarm.refreshseconds=" + edge.RefreshSeconds.DurationValue().String(),
 		"--entrypoints.web.address=:80",
 		"--entrypoints.web.http.redirections.entrypoint.to=websecure",
 		"--entrypoints.web.http.redirections.entrypoint.scheme=https",
@@ -261,6 +262,13 @@ func buildDeployLabels(cfg *ResolvedConfig, svcName string, svc ServiceConfig, p
 		)
 		if svc.Streaming {
 			labels = append(labels, fmt.Sprintf("traefik.http.services.%s.loadbalancer.responseforwarding.flushinterval=-1", routerName))
+		}
+		if !svc.Healthcheck.Disabled {
+			labels = append(labels,
+				fmt.Sprintf("traefik.http.services.%s.loadbalancer.healthcheck.path=%s", routerName, cfg.Target.HealthPath),
+				fmt.Sprintf("traefik.http.services.%s.loadbalancer.healthcheck.interval=1s", routerName),
+				fmt.Sprintf("traefik.http.services.%s.loadbalancer.healthcheck.timeout=1s", routerName),
+			)
 		}
 	}
 

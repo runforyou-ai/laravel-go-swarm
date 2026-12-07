@@ -85,12 +85,13 @@ type AppConfig struct {
 
 // EdgeConfig 描述全局 Traefik v3 边缘反代与 Overlay 网络参数。
 type EdgeConfig struct {
-	Image        string   `yaml:"image,omitempty"`
-	Network      string   `yaml:"network,omitempty"`
-	CertResolver string   `yaml:"cert_resolver,omitempty"`
-	ReadTimeout  Duration `yaml:"read_timeout,omitempty"`
-	WriteTimeout Duration `yaml:"write_timeout,omitempty"`
-	IdleTimeout  Duration `yaml:"idle_timeout,omitempty"`
+	Image          string   `yaml:"image,omitempty"`
+	Network        string   `yaml:"network,omitempty"`
+	CertResolver   string   `yaml:"cert_resolver,omitempty"`
+	RefreshSeconds Duration `yaml:"refresh_seconds,omitempty"`
+	ReadTimeout    Duration `yaml:"read_timeout,omitempty"`
+	WriteTimeout   Duration `yaml:"write_timeout,omitempty"`
+	IdleTimeout    Duration `yaml:"idle_timeout,omitempty"`
 }
 
 // ServiceConfig 描述一个 Swarm 服务及其优雅停机、健康检查与路由规则。
@@ -180,6 +181,8 @@ type TargetConfig struct {
 	EnvFile          string                     `yaml:"env_file,omitempty"`
 	HealthURL        string                     `yaml:"health_url,omitempty"`
 	HealthPath       string                     `yaml:"health_path,omitempty"`
+	Platform         string                     `yaml:"platform,omitempty"`
+	AdvertiseAddr    string                     `yaml:"advertise_addr,omitempty"`
 	Replicas         *int                       `yaml:"replicas,omitempty"`
 	PreDeployNetwork string                     `yaml:"pre_deploy_network,omitempty"`
 	Env              map[string]string          `yaml:"env,omitempty"`
@@ -326,13 +329,16 @@ func applyAppDefaults(app *AppConfig, appDir string) {
 	}
 
 	if strings.TrimSpace(app.Edge.Image) == "" {
-		app.Edge.Image = "traefik:v3.4"
+		app.Edge.Image = "traefik:v3.8"
 	}
 	if strings.TrimSpace(app.Edge.Network) == "" {
 		app.Edge.Network = "edge"
 	}
 	if strings.TrimSpace(app.Edge.CertResolver) == "" {
 		app.Edge.CertResolver = "letsencrypt"
+	}
+	if app.Edge.RefreshSeconds <= 0 {
+		app.Edge.RefreshSeconds = Duration(2 * time.Second)
 	}
 	if app.Edge.ReadTimeout <= 0 {
 		app.Edge.ReadTimeout = Duration(600 * time.Second)
@@ -658,6 +664,14 @@ func (r *ResolvedConfig) EffectiveReplicas(serviceName string) int {
 		return *svc.Replicas
 	}
 	return 1
+}
+
+// EffectivePlatform 返回目标实际构建平台（优先采用目标级覆盖，否则使用应用默认值）。
+func (r *ResolvedConfig) EffectivePlatform() string {
+	if trimmed := strings.TrimSpace(r.Target.Platform); trimmed != "" {
+		return trimmed
+	}
+	return r.App.Platform
 }
 
 // EffectiveHealthURL 返回部署后需要探测的外部健康检查地址（无公开服务且未配置 health_url 时返回空）。

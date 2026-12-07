@@ -88,7 +88,7 @@ func TestCLIHelpTasksAndRender(t *testing.T) {
 	if err := run(context.Background(), []string{"render", "-c", cfgPath, "-t", "prod", "--traefik"}, d, &out, &errOut); err != nil {
 		t.Fatalf("render traefik: %v", err)
 	}
-	if !strings.Contains(out.String(), "traefik:v3.4") {
+	if !strings.Contains(out.String(), "traefik:v3.8") {
 		t.Fatalf("unexpected traefik output:\n%s", out.String())
 	}
 }
