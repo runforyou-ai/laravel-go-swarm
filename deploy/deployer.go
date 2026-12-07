@@ -18,46 +18,6 @@ import (
 	"time"
 )
 
-const initHostScript = `set -euo pipefail
-edge_net="$1"
-skip_install="$2"
-advertise_addr="${3:-}"
-
-if ! command -v docker >/dev/null 2>&1; then
-  if [[ "$skip_install" == "true" ]]; then
-    echo "docker is not installed on target host" >&2
-    exit 1
-  fi
-  curl -fsSL https://get.docker.com | sudo sh
-fi
-
-if [[ "$(id -u)" -ne 0 ]] && getent group docker >/dev/null 2>&1; then
-  sudo usermod -aG docker "$USER" || true
-fi
-
-DOCKER="docker"
-if ! docker info >/dev/null 2>&1; then
-  DOCKER="sudo docker"
-fi
-
-if [[ "$($DOCKER info --format '{{.Swarm.LocalNodeState}}')" != "active" ]]; then
-  if [[ -n "$advertise_addr" ]]; then
-    $DOCKER swarm init --advertise-addr "$advertise_addr"
-  elif ! $DOCKER swarm init; then
-    fallback_ip="$(hostname -I | awk '{print $1}')"
-    if [[ -z "$fallback_ip" ]]; then
-      echo "failed to determine --advertise-addr for swarm init" >&2
-      exit 1
-    fi
-    $DOCKER swarm init --advertise-addr "$fallback_ip"
-  fi
-fi
-
-if ! $DOCKER network inspect "$edge_net" >/dev/null 2>&1; then
-  $DOCKER network create --driver overlay --attachable "$edge_net"
-fi
-`
-
 // Deployer 通过 docker -H ssh://<host> 与 Swarm 管理节点交互完成构建、推送、Secret 轮换、迁移与滚动发布。
 type Deployer struct {
 	Exec       Executor
@@ -74,13 +34,6 @@ func NewDeployer() *Deployer {
 		Stdout:     os.Stdout,
 		Stderr:     os.Stderr,
 	}
-}
-
-// InitOptions 控制主机初始化行为。
-type InitOptions struct {
-	SkipDockerInstall bool
-	SkipTraefik       bool
-	TraefikOnly       bool
 }
 
 // InitResult 返回主机初始化与 Traefik 边缘栈结果。
@@ -163,51 +116,80 @@ type RunTaskResult struct {
 	Steps  []string `json:"steps"`
 }
 
-// InitHost 在目标机初始化 Docker Swarm、创建 Overlay 网络并部署嵌入式 Traefik v3 边缘代理。
-func (d *Deployer) InitHost(ctx context.Context, cfg *ResolvedConfig, opts InitOptions) (*InitResult, error) {
-	if opts.SkipTraefik && opts.TraefikOnly {
-		return nil, errors.New("init options: skip-traefik and traefik-only cannot both be enabled")
+// InitHost 通过 docker -H ssh://<host> 在已安装 Docker 的目标机初始化 Swarm、Overlay 网络与 Traefik v3 边缘栈。
+func (d *Deployer) InitHost(ctx context.Context, cfg *ResolvedConfig) (*InitResult, error) {
+	traefikYAML, err := RenderTraefik(cfg)
+	if err != nil {
+		return nil, err
 	}
 
-	var traefikYAML string
-	if !opts.SkipTraefik {
-		var err error
-		traefikYAML, err = RenderTraefik(cfg)
-		if err != nil {
-			return nil, err
+	host := dockerHost(cfg.Target.Host)
+	edgeNet := cfg.App.Edge.Network
+	d.logf("==> 检查 %s 上的 Docker Swarm 状态 (%s)", cfg.Target.Host, edgeNet)
+
+	stateRes, err := d.exec().Run(ctx, CmdSpec{
+		Name: "docker",
+		Args: []string{"-H", host, "info", "--format", "{{.Swarm.LocalNodeState}}"},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("check docker swarm state on %s: %w", cfg.Target.Host, err)
+	}
+	if strings.TrimSpace(stateRes.Stdout) != "active" {
+		d.logf("==> 初始化 Swarm 管理节点 (%s)", cfg.Target.Host)
+		initArgs := []string{"-H", host, "swarm", "init"}
+		if addr := strings.TrimSpace(cfg.Target.AdvertiseAddr); addr != "" {
+			initArgs = append(initArgs, "--advertise-addr", addr)
 		}
-	}
-
-	if !opts.TraefikOnly {
-		d.logf("==> 初始化 %s 上的 Docker Swarm 与 Overlay 网络 (%s)", cfg.Target.Host, cfg.App.Edge.Network)
-		skipFlag := strconv.FormatBool(opts.SkipDockerInstall)
-		if _, err := d.exec().Run(ctx, CmdSpec{
-			Name:   "ssh",
-			Args:   []string{cfg.Target.Host, "bash", "-s", "--", cfg.App.Edge.Network, skipFlag, strings.TrimSpace(cfg.Target.AdvertiseAddr)},
-			Stdin:  strings.NewReader(initHostScript),
-			Stdout: d.stdout(),
-			Stderr: d.stderr(),
-		}); err != nil {
-			return nil, fmt.Errorf("init host %s: %w", cfg.Target.Host, err)
-		}
-	}
-
-	if !opts.SkipTraefik {
-		d.logf("==> 部署 Traefik 边缘代理 Stack (%s)", cfg.App.Edge.Network)
 		if _, err := d.exec().Run(ctx, CmdSpec{
 			Name:   "docker",
-			Args:   []string{"-H", dockerHost(cfg.Target.Host), "stack", "deploy", "--detach=false", "-c", "-", "traefik"},
-			Stdin:  strings.NewReader(traefikYAML),
+			Args:   initArgs,
 			Stdout: d.stdout(),
 			Stderr: d.stderr(),
 		}); err != nil {
-			return nil, fmt.Errorf("deploy traefik stack: %w", err)
+			return nil, fmt.Errorf("docker swarm init on %s: %w", cfg.Target.Host, err)
 		}
+	}
+
+	netRes, err := d.exec().Run(ctx, CmdSpec{
+		Name: "docker",
+		Args: []string{"-H", host, "network", "ls", "--filter", "name=" + edgeNet, "--format", "{{.Name}}"},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list docker networks on %s: %w", cfg.Target.Host, err)
+	}
+	hasNet := false
+	for _, line := range strings.Split(netRes.Stdout, "\n") {
+		if strings.TrimSpace(line) == edgeNet {
+			hasNet = true
+			break
+		}
+	}
+	if !hasNet {
+		d.logf("==> 创建 Overlay 网络 %s", edgeNet)
+		if _, err := d.exec().Run(ctx, CmdSpec{
+			Name:   "docker",
+			Args:   []string{"-H", host, "network", "create", "--driver", "overlay", "--attachable", edgeNet},
+			Stdout: d.stdout(),
+			Stderr: d.stderr(),
+		}); err != nil {
+			return nil, fmt.Errorf("create overlay network %s: %w", edgeNet, err)
+		}
+	}
+
+	d.logf("==> 部署 Traefik 边缘代理 Stack (%s)", edgeNet)
+	if _, err := d.exec().Run(ctx, CmdSpec{
+		Name:   "docker",
+		Args:   []string{"-H", host, "stack", "deploy", "--detach=false", "-c", "-", "traefik"},
+		Stdin:  strings.NewReader(traefikYAML),
+		Stdout: d.stdout(),
+		Stderr: d.stderr(),
+	}); err != nil {
+		return nil, fmt.Errorf("deploy traefik stack: %w", err)
 	}
 
 	return &InitResult{
 		Host:        cfg.Target.Host,
-		Network:     cfg.App.Edge.Network,
+		Network:     edgeNet,
 		TraefikYAML: traefikYAML,
 	}, nil
 }

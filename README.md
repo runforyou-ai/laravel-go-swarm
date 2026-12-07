@@ -51,6 +51,10 @@ func main() {
 
 Swarm mounts `.env` secrets at `/app/.env` (`0400`, UID/GID `65532`), where `go.laravel.com` reads them natively at startup.
 
+## Requirements
+
+The target host has Docker Engine installed (accessible to the SSH deploy user) and ports `80` / `443` available for Traefik.
+
 ## Deployment Quick Start
 
 Create `swarm.yaml` at the repository root:
@@ -96,15 +100,6 @@ Initialize a Swarm manager host and deploy:
 ```shell
 go tool swarm init -t prod
 go tool swarm deploy -t prod
-```
-
-For staged cutovers from an existing reverse proxy, initialize Swarm first, deploy the application stack, then switch Traefik in:
-
-```shell
-go tool swarm init -t prod --skip-traefik
-go tool swarm deploy -t prod --skip-health
-# Stop the legacy reverse proxy on ports 80/443, then attach Traefik:
-go tool swarm init -t prod --traefik-only
 ```
 
 Other commands:

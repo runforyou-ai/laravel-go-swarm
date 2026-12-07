@@ -375,7 +375,7 @@ func TestInitHostRollbackStatusAndRunTask(t *testing.T) {
 
 	d := &Deployer{Exec: exec, Stdout: io.Discard, Stderr: io.Discard}
 
-	if _, err := d.InitHost(context.Background(), cfg, InitOptions{SkipDockerInstall: true}); err != nil {
+	if _, err := d.InitHost(context.Background(), cfg); err != nil {
 		t.Fatalf("InitHost: %v", err)
 	}
 
@@ -444,7 +444,7 @@ func TestDeployDryRunDoesNotMutate(t *testing.T) {
 	}
 }
 
-func TestInitHostStagedCutoverAndTargetPlatform(t *testing.T) {
+func TestInitHostPureDockerAndTargetPlatform(t *testing.T) {
 	t.Parallel()
 
 	repo := writeTestRepo(t, false)
@@ -458,33 +458,59 @@ func TestInitHostStagedCutoverAndTargetPlatform(t *testing.T) {
 		t.Fatalf("EffectivePlatform = %q, want linux/arm64", got)
 	}
 
-	exec := &fakeExecutor{}
-	d := &Deployer{Exec: exec, Stdout: io.Discard, Stderr: io.Discard}
-
-	if _, err := d.InitHost(context.Background(), cfg, InitOptions{SkipTraefik: true, TraefikOnly: true}); err == nil {
-		t.Fatal("expected error when SkipTraefik and TraefikOnly are both true")
+	// 场景 1：Swarm 未初始化且 edge 网络不存在时，全流程经 docker -H ssh:// 完成初始化并带 --advertise-addr。
+	freshExec := &fakeExecutor{
+		handler: func(spec CmdSpec, _ string) (CmdResult, error) {
+			if spec.Name == "docker" && slices.Contains(spec.Args, "info") {
+				return CmdResult{Stdout: "inactive\n"}, nil
+			}
+			return CmdResult{}, nil
+		},
 	}
-
-	skipRes, err := d.InitHost(context.Background(), cfg, InitOptions{SkipTraefik: true})
+	freshRes, err := (&Deployer{Exec: freshExec, Stdout: io.Discard, Stderr: io.Discard}).InitHost(context.Background(), cfg)
 	if err != nil {
-		t.Fatalf("InitHost SkipTraefik: %v", err)
+		t.Fatalf("InitHost fresh: %v", err)
 	}
-	if skipRes.TraefikYAML != "" {
-		t.Fatalf("expected empty TraefikYAML when SkipTraefik is true")
-	}
-	if len(exec.calls) != 1 || exec.calls[0].Name != "ssh" || exec.calls[0].Args[len(exec.calls[0].Args)-1] != "10.0.0.10" {
-		t.Fatalf("unexpected calls for SkipTraefik: %+v", exec.calls)
+	if freshRes.TraefikYAML == "" {
+		t.Fatal("expected rendered TraefikYAML")
 	}
 
-	exec.calls = nil
-	onlyRes, err := d.InitHost(context.Background(), cfg, InitOptions{TraefikOnly: true})
-	if err != nil {
-		t.Fatalf("InitHost TraefikOnly: %v", err)
+	var cmds []string
+	for _, call := range freshExec.calls {
+		if call.Name != "docker" {
+			t.Fatalf("InitHost must use docker CLI only, got %q", call.Name)
+		}
+		cmds = append(cmds, strings.Join(call.Args, " "))
 	}
-	if onlyRes.TraefikYAML == "" {
-		t.Fatal("expected rendered TraefikYAML when TraefikOnly is true")
+	wantSubstrings := []string{
+		"info --format {{.Swarm.LocalNodeState}}",
+		"swarm init --advertise-addr 10.0.0.10",
+		"network ls --filter name=edge",
+		"network create --driver overlay --attachable edge",
+		"stack deploy --detach=false -c - traefik",
 	}
-	if len(exec.calls) != 1 || exec.calls[0].Name != "docker" || !slices.Contains(exec.calls[0].Args, "traefik") {
-		t.Fatalf("unexpected calls for TraefikOnly: %+v", exec.calls)
+	for i, want := range wantSubstrings {
+		if i >= len(cmds) || !strings.Contains(cmds[i], want) {
+			t.Fatalf("step %d = %q, want substring %q (all=%v)", i, cmds, want, cmds)
+		}
+	}
+
+	// 场景 2：Swarm 已激活且 edge 网络已存在时，跳过 swarm init 与 network create，仅更新 Traefik 栈。
+	activeExec := &fakeExecutor{
+		handler: func(spec CmdSpec, _ string) (CmdResult, error) {
+			if spec.Name == "docker" && slices.Contains(spec.Args, "info") {
+				return CmdResult{Stdout: "active\n"}, nil
+			}
+			if spec.Name == "docker" && slices.Contains(spec.Args, "network") && slices.Contains(spec.Args, "ls") {
+				return CmdResult{Stdout: "other\nedge\n"}, nil
+			}
+			return CmdResult{}, nil
+		},
+	}
+	if _, err := (&Deployer{Exec: activeExec, Stdout: io.Discard, Stderr: io.Discard}).InitHost(context.Background(), cfg); err != nil {
+		t.Fatalf("InitHost active: %v", err)
+	}
+	if len(activeExec.calls) != 3 {
+		t.Fatalf("expected 3 docker calls when already initialized, got %d (%+v)", len(activeExec.calls), activeExec.calls)
 	}
 }

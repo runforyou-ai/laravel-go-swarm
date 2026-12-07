@@ -43,12 +43,14 @@ func Options() laravel.Options {
 
 在入口中使用 `swarm.Run(bootstrap.Options())`；自定义 `http.Server` 生命周期时，在入口调用 `swarm.HandleHealthcheck(os.Args[1:])` 并使用 `swarm.NewDrainer("/up")` 包装路由。
 
+## 前置条件
+
+目标服务器已安装 Docker Engine、SSH 部署用户可直接执行 `docker` 命令，且 `80` / `443` 端口空闲供 Traefik 使用。
+
 ## 部署命令
 
 ```shell
-go tool swarm init -t prod                                      # 初始化 Docker / Swarm / edge 网络 / Traefik v3
-go tool swarm init -t prod --skip-traefik                       # 仅初始化 Docker / Swarm / edge 网络（分阶段割接前预备）
-go tool swarm init -t prod --traefik-only                       # 仅部署或更新 Traefik v3 边缘代理栈
+go tool swarm init -t prod                                      # 初始化 Swarm / edge 网络 / Traefik v3 边缘栈
 go tool swarm deploy -t prod                                    # 构建推送镜像、轮换 Secret、执行 pre_deploy、滚动发布与探活
 go tool swarm deploy -t prod --image ghcr.io/org/app:sha-xxx    # 直接发布指定镜像
 go tool swarm render -t prod [--traefik]                        # 预览渲染出的 Stack 或 Traefik YAML
