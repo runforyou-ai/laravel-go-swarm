@@ -12,22 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	laravel "go.laravel.com"
 	"go.laravel.com/console"
 )
-
-// Run 是接入 Swarm 探针的统一应用入口：当首参数为 healthcheck 或 swarm:healthcheck 时直接执行探针，
-// 其余参数交由 laravel.Run 启动应用。
-func Run(options laravel.Options) {
-	if handled, err := HandleHealthcheck(os.Args[1:]); handled {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
-	}
-	laravel.Run(options)
-}
 
 // HandleHealthcheck 判断命令行参数是否为 healthcheck 或 swarm:healthcheck，若是则直接发起 HTTP 探针，不初始化应用内核。
 func HandleHealthcheck(args []string) (bool, error) {

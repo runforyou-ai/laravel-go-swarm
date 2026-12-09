@@ -41,7 +41,7 @@ func Options() laravel.Options {
 }
 ```
 
-在入口中使用 `swarm.Run(bootstrap.Options())`；自定义 `http.Server` 生命周期时，在入口调用 `swarm.HandleHealthcheck(os.Args[1:])` 并使用 `swarm.NewDrainer("/up")` 包装路由。
+在入口中使用 `swarm.Run(bootstrap.Options())`（自动处理 `healthcheck` 探针，并在配置了 `SHUTDOWN_DRAIN_DELAY` 或 `swarm.yaml` 的 `drain_delay` 时先切换 `/up` 返回 `503` 等待摘流再优雅停机）；若使用自定义 `http.Server`，也可单独调用 `swarm.HandleHealthcheck(os.Args[1:])` 与 `swarm.NewDrainer("/up")`。
 
 ## 前置条件
 

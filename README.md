@@ -41,13 +41,15 @@ func Options() laravel.Options {
 }
 ```
 
-Use `swarm.Run` in `main.go` (or call `swarm.HandleHealthcheck(os.Args[1:])` and wrap custom HTTP handlers with `swarm.NewDrainer("/up")`):
+Use `swarm.Run` in `main.go` (automatically handles `healthcheck` probes and `SHUTDOWN_DRAIN_DELAY` draining before `server.Shutdown`):
 
 ```go
 func main() {
 	swarm.Run(bootstrap.Options())
 }
 ```
+
+When using a custom `http.Server`, you can still call `swarm.HandleHealthcheck(os.Args[1:])` and wrap handlers with `swarm.NewDrainer("/up")`.
 
 Swarm mounts `.env` secrets at `/app/.env` (`0400`, UID/GID `65532`), where `go.laravel.com` reads them natively at startup.
 
